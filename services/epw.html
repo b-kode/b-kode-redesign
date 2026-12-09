@@ -295,8 +295,32 @@
 										<div class="svc-req-row">
 											<label class="svc-req-check svc-req-uhi">
 												<input type="checkbox" id="reqUhi" checked><span class="svc-req-check-box"></span>
-												Apply Urban Heat Island correction (Local Climate Zone &times; UWG)
+												Apply Urban Heat Island correction
 											</label>
+										</div>
+										<div class="svc-req-row" data-uhi-method-field>
+											<div class="svc-field">
+												<label for="reqUhiMethod">Correction method</label>
+												<select id="reqUhiMethod">
+													<option value="UWG" selected>Local Climate Zone &times; UWG</option>
+													<option value="ML">ML-UrbanHeat (point on the map)</option>
+												</select>
+											</div>
+										</div>
+										<div class="svc-req-row" data-ml-field hidden>
+											<div class="svc-field">
+												<label for="reqMlRadius">Radius around the point</label>
+												<select id="reqMlRadius">
+													<option value="50">50 m</option>
+													<option value="100">100 m</option>
+													<option value="200" selected>200 m</option>
+													<option value="300">300 m</option>
+													<option value="500">500 m</option>
+													<option value="750">750 m</option>
+													<option value="1000">1000 m</option>
+												</select>
+												<p class="svc-req-hint">Averaged over this circle. Uses the map in step 2: pick the point inside a black city outline (historical files only).</p>
+											</div>
 										</div>
 										<div class="svc-req-row" data-lcz-field>
 											<div class="svc-field">

@@ -547,6 +547,7 @@
   font-size: 0.8em;
   color: var(--text);
 }
+.svc-req-map-hint.is-warn{ color: var(--accent-ink, #b8483f); font-weight: 700; }
 .svc-req-label-note{
   font-weight: 400;
   text-transform: none;
