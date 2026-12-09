@@ -213,7 +213,8 @@ async function initEpwDemo(el){
    (AMY = one specific year, TMY = a reference period) for any
    coordinate; future TMY/DSY/XTMY/XDSY from CMIP6 for a GHSL city only
    (a global warming level, default 3 °C, or SSP2-4.5 / SSP5-8.5);
-   UHI correction needs an LCZ. Submits to the B-Kode intake service
+   UHI correction needs an LCZ (UWG) or a point picked on its own map in
+   the location's city (ML-UrbanHeat, initMlPicker). Submits to the B-Kode intake service
    (cloud route, default) when EPW_INTAKE_URL and EPW_TURNSTILE_SITEKEY
    are set; otherwise to Formspree (see EPW_FORMSPREE_ENDPOINT below),
    and to a pre-filled mailto if that isn't configured either.
@@ -230,12 +231,15 @@ const EPW_INTAKE_URL = 'https://epw-intake-531138150116.europe-west4.run.app/req
 const EPW_TURNSTILE_SITEKEY = '0x4AAAAAAGV4JQpM8fwNUxqf';   // Cloudflare Turnstile site key (bot check)
 const EPW_USE_CLOUD = Boolean(EPW_INTAKE_URL && EPW_TURNSTILE_SITEKEY);
 
-/* ML urban correction: where a point may be chosen. The intake service answers
-   GET /ml-areas?bbox=w,s,e,n with the GHS urban centres (R2024A) grown by 1 km
-   in the view, the same area its own check accepts; a view wider than 6 degrees
-   gets no outlines ("zoom in"). */
+/* ML urban correction: the point it averages around is chosen on its own map
+   in step 4, separate from the weather-file location of step 2. The intake
+   service answers GET /ml-areas?bbox=w,s,e,n with the GHS urban centres
+   (R2024A) grown by 1 km in that box, the same area its own check accepts.
+   The map opens on the chosen location and shows only the outline of the urban
+   centre that location lies in; the point (default: the location itself) can
+   be moved inside that outline. The server checks the point again. */
 const EPW_ML_AREAS_URL = EPW_INTAKE_URL ? EPW_INTAKE_URL.replace(/\/request$/, '/ml-areas') : '';
-const ML_MAX_SPAN_DEG = 6;
+const ML_VIEW_HALF_DEG = 0.4;          // box fetched around the location: the outline of a large city fits in it
 
 // ray casting on one ring of [lon, lat] pairs
 function inRing(x, y, ring){
@@ -251,6 +255,15 @@ function inGeometry(lon, lat, g){
   const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
   return polys.some(rings => inRing(lon, lat, rings[0]) && !rings.slice(1).some(h => inRing(lon, lat, h)));
 }
+// bounding box [[w, s], [e, n]] of a GeoJSON Polygon / MultiPolygon
+function geometryBounds(g){
+  const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  let w = 180, s = 90, e = -180, n = -90;
+  polys.forEach(rings => rings[0].forEach(([x, y]) => {
+    w = Math.min(w, x); e = Math.max(e, x); s = Math.min(s, y); n = Math.max(n, y);
+  }));
+  return [[w, s], [e, n]];
+}
 // circle of radius_m around the point as a 64-vertex polygon (local equirectangular; < 0.1 % off at 1 km)
 function circlePolygon(lon, lat, radius_m){
   const m = 111320, ring = [];
@@ -262,123 +275,190 @@ function circlePolygon(lon, lat, radius_m){
 }
 const EMPTY_FC = { type: 'FeatureCollection', features: [] };
 
-/* Pick-a-point map for the optional "custom location" (historical files
-   only). It is created the first time the panel is shown (a map inside a
-   hidden box has no size), click/drag a marker and the #reqLat/#reqLon
-   inputs follow; typing coordinates moves the marker too. With the ML urban
-   correction on (setMl) the map also draws the black outlines in which a
-   point may be chosen and the circle the correction averages over; a click
-   outside every outline is refused. */
-function initLocationMap(form){
-  const mapEl = form.querySelector('#reqLocMap');
-  const $hint = form.querySelector('.svc-req-map-hint');
-  const baseHint = $hint ? $hint.textContent : '';
-  if (!mapEl || typeof maplibregl === 'undefined') {
-    return { ensure(){}, setMl(){}, mlInside: () => null };
+/* getLocation() -> { lat, lon, cityId } of step 2, or null. update() after the
+   location, the method or the radius changed. get() -> the request fields
+   ({ mlLat, mlLon }) or an { error } to show. */
+function initMlPicker(form, getLocation){
+  const mapEl = form.querySelector('#reqMlMap');
+  const $msg = form.querySelector('[data-ml-msg]');
+  const $radius = form.querySelector('#reqMlRadius');
+  if (!mapEl || typeof maplibregl === 'undefined' || !EPW_ML_AREAS_URL) {
+    return { update(){}, get: () => ({ error: 'The ML correction is not available on this page.' }) };
   }
-  const $lat = form.querySelector('#reqLat');
-  const $lon = form.querySelector('#reqLon');
   let map = null, marker = null, ready = false;
-  let ml = { on: false, radius: 200 };
-  let areas = null;            // features in the current view, null = not known (not loaded, failed or too wide)
-  let pending = null, timer = null;
+  let on = false;
+  let locKey = '';            // the location the outline was loaded for
+  let outline = null;         // GeoJSON feature of the location's urban centre; null = not (yet) known
+  let state = 'idle';         // idle | loading | ok | outside | failed
+  let point = null;           // { lat, lon }
+  let pending = null;
 
-  let areaHint = '';           // what the outlines of the view say; a refused click overrides it until the next pick
-  const hint = (msg, warn) => {
-    if (!warn) areaHint = msg || '';
-    if (!$hint) return;
-    $hint.textContent = msg || baseHint;
-    $hint.classList.toggle('is-warn', Boolean(warn));
+  const say = (text, warn) => {
+    $msg.textContent = text;
+    $msg.classList.toggle('is-warn', Boolean(warn));
   };
-  const point = () => {
-    const lat = parseFloat($lat.value), lon = parseFloat($lon.value);
-    return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
-      ? { lat, lon } : null;
-  };
-  // true / false when the outlines of the point's view are known, null otherwise
-  function mlInside(lon, lat){
-    if (!areas || !map) return null;
-    const b = map.getBounds();
-    if (lon < b.getWest() || lon > b.getEast() || lat < b.getSouth() || lat > b.getNorth()) return null;
-    return areas.some(f => inGeometry(lon, lat, f.geometry));
+  const radius = () => Number($radius.value) || 200;
+
+  function draw(){
+    if (!ready) return;
+    map.getSource('ml-area').setData(outline ? { type: 'FeatureCollection', features: [outline] } : EMPTY_FC);
+    map.getSource('ml-circle').setData(point && state !== 'outside' ? circlePolygon(point.lon, point.lat, radius()) : EMPTY_FC);
+    if (point && state !== 'outside') {
+      if (marker) marker.setLngLat([point.lon, point.lat]);
+      else {
+        marker = new maplibregl.Marker({ draggable: true, color: '#e97770' }).setLngLat([point.lon, point.lat]).addTo(map);
+        marker.on('drag', () => {
+          const p = marker.getLngLat();
+          map.getSource('ml-circle').setData(circlePolygon(p.lng, p.lat, radius()));
+        });
+        marker.on('dragend', () => { const p = marker.getLngLat(); choose(p.lng, p.lat); });
+      }
+    } else if (marker) { marker.remove(); marker = null; }
   }
 
-  function drawCircle(){
-    if (!ready) return;
-    const p = point();
-    map.getSource('ml-circle').setData(ml.on && p ? circlePolygon(p.lon, p.lat, ml.radius) : EMPTY_FC);
-  }
-
-  function loadAreas(){
-    if (!ready) return;
-    if (!ml.on) { areas = null; map.getSource('ml-areas').setData(EMPTY_FC); hint(); return; }
-    const b = map.getBounds();
-    const w = Math.max(b.getWest(), -180), e = Math.min(b.getEast(), 180);
-    const s = Math.max(b.getSouth(), -90), n = Math.min(b.getNorth(), 90);
-    if (pending) pending.abort();
-    if (!EPW_ML_AREAS_URL || e - w > ML_MAX_SPAN_DEG || n - s > ML_MAX_SPAN_DEG) {
-      areas = null;
-      map.getSource('ml-areas').setData(EMPTY_FC);
-      hint('Zoom in on the city: the black outlines show where the ML correction can be used.');
+  function choose(lon, lat){
+    if (outline && !inGeometry(lon, lat, outline.geometry)) {
+      say('That point is outside the black outline: choose a point in the city of your location.', true);
+      draw();                    // the marker goes back to the last valid point
       return;
     }
+    point = { lat, lon };
+    say(`Point ${lat.toFixed(4)}, ${lon.toFixed(4)}: the correction averages over the ${radius()} m circle. ` +
+        'Click or drag to move it inside the black outline.');
+    draw();
+  }
+
+  function load(loc){
+    if (pending) pending.abort();
+    state = 'loading'; outline = null; point = { lat: loc.lat, lon: loc.lon };
+    say('Loading the city outline…');
+    draw();
+    const bbox = [loc.lon - ML_VIEW_HALF_DEG, loc.lat - ML_VIEW_HALF_DEG / 2,
+                  loc.lon + ML_VIEW_HALF_DEG, loc.lat + ML_VIEW_HALF_DEG / 2]
+      .map((v, i) => Math.max(Math.min(v, i % 2 ? 90 : 180), i % 2 ? -90 : -180).toFixed(4)).join(',');
     pending = new AbortController();
-    const bbox = [w, s, e, n].map(v => v.toFixed(4)).join(',');
     fetch(`${EPW_ML_AREAS_URL}?bbox=${bbox}`, { signal: pending.signal })
       .then(r => r.ok ? r.json() : Promise.reject(new Error(r.status)))
       .then(fc => {
-        areas = fc.features || [];
-        map.getSource('ml-areas').setData({ type: 'FeatureCollection', features: areas });
-        hint(areas.length
-          ? 'Click inside a black outline (a city plus 1 km) to place the point.' +
-            (fc.truncated ? ' Zoom in to see every city.' : '')
-          : 'No city in view: the ML correction is offered inside cities only.');
+        const feats = fc.features || [];
+        // the centre that holds the location; a picked city's own id first (its point may sit in two outlines)
+        outline = feats.find(f => loc.cityId != null && f.properties.city_id === loc.cityId
+                               && inGeometry(loc.lon, loc.lat, f.geometry))
+               || feats.find(f => inGeometry(loc.lon, loc.lat, f.geometry)) || null;
+        if (!outline) {
+          state = 'outside';
+          say('Your location is not in a city (an urban centre plus 1 km), so the ML correction cannot be used here. ' +
+              'Choose the UWG correction or a location in a city.', true);
+        } else {
+          state = 'ok';
+          choose(point.lon, point.lat);
+          if (ready) map.fitBounds(geometryBounds(outline.geometry), { padding: 20, duration: 0 });
+        }
+        draw();
       })
       .catch(err => {
         if (err.name === 'AbortError') return;
-        areas = null;
-        map.getSource('ml-areas').setData(EMPTY_FC);
-        hint('The city outlines could not be loaded; the point is checked when you send the request.', true);
+        state = 'failed'; outline = null;
+        say('The city outline could not be loaded; the point is checked when you send the request.', true);
+        draw();
       });
   }
 
-  function setPoint(lng, lat, { fly = false } = {}){
-    $lat.value = lat.toFixed(4);
-    $lon.value = lng.toFixed(4);
-    placeMarker(lng, lat, { fly });
-    drawCircle();
-    if (ml.on) hint(areaHint);
+  function create(loc){
+    map = new maplibregl.Map({
+      container: mapEl,
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: 'raster', tileSize: 256,
+            tiles: ['https://a.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    'https://b.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    'https://c.tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            attribution: '\u00a9 OpenStreetMap',
+          },
+          'ml-area': { type: 'geojson', data: EMPTY_FC },
+          'ml-circle': { type: 'geojson', data: EMPTY_FC },
+        },
+        layers: [
+          { id: 'osm', type: 'raster', source: 'osm' },
+          { id: 'ml-area-line', type: 'line', source: 'ml-area', paint: { 'line-color': '#000000', 'line-width': 2 } },
+          { id: 'ml-circle-fill', type: 'fill', source: 'ml-circle', paint: { 'fill-color': '#e97770', 'fill-opacity': 0.2 } },
+          { id: 'ml-circle-line', type: 'line', source: 'ml-circle', paint: { 'line-color': '#b8483f', 'line-width': 2 } },
+        ],
+      },
+      center: [loc.lon, loc.lat], zoom: 12,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    map.on('click', e => { if (state === 'ok' || state === 'failed') choose(e.lngLat.lng, e.lngLat.lat); });
+    map.once('load', () => {
+      ready = true;
+      if (outline) map.fitBounds(geometryBounds(outline.geometry), { padding: 20, duration: 0 });
+      draw();
+    });
   }
+
+  return {
+    update(isOn){
+      on = isOn;
+      if (!on) return;
+      const loc = getLocation();
+      if (!loc) {
+        locKey = ''; state = 'idle'; outline = null; point = null;
+        say('Choose the location in step 2 first: this map then opens on it.', true);
+        if (ready) draw();
+        return;
+      }
+      if (!map) create(loc); else map.resize();
+      const key = `${loc.lat.toFixed(4)},${loc.lon.toFixed(4)},${loc.cityId}`;
+      if (key !== locKey) {          // a new location: start again from it
+        locKey = key;
+        map.jumpTo({ center: [loc.lon, loc.lat], zoom: 12 });
+        load(loc);
+      } else if (point && state === 'ok') choose(point.lon, point.lat);   // radius changed
+      else draw();
+    },
+    get(){
+      if (!getLocation()) return { error: 'Choose the location in step 2 first.' };
+      if (state === 'loading') return { error: 'Wait for the city outline to load, then send again.' };
+      if (state === 'outside') return { error: 'Your location is not in a city: the ML correction cannot be used there; choose UWG.' };
+      if (!point) return { error: 'Pick the point for the ML correction on the map in step 4.' };
+      return { mlLat: point.lat.toFixed(4), mlLon: point.lon.toFixed(4) };
+    },
+  };
+}
+
+/* Pick-a-point map for the optional "custom location" (historical files
+   only). It is created the first time the panel is shown (a map inside a
+   hidden box has no size), click/drag a marker and the #reqLat/#reqLon
+   inputs follow; typing coordinates moves the marker too. */
+function initLocationMap(form){
+  const mapEl = form.querySelector('#reqLocMap');
+  if (!mapEl || typeof maplibregl === 'undefined') return { ensure(){} };
+  const $lat = form.querySelector('#reqLat');
+  const $lon = form.querySelector('#reqLon');
+  let map = null, marker = null;
 
   function placeMarker(lng, lat, { fly = false } = {}){
     if (marker) marker.setLngLat([lng, lat]);
     else {
       marker = new maplibregl.Marker({ draggable: true, color: '#e97770' }).setLngLat([lng, lat]).addTo(map);
-      let from = null;
-      marker.on('dragstart', () => { from = marker.getLngLat(); });
-      marker.on('drag', () => {
-        if (!ready || !ml.on) return;
-        const p = marker.getLngLat();
-        map.getSource('ml-circle').setData(circlePolygon(p.lng, p.lat, ml.radius));
-      });
       marker.on('dragend', () => {
         const p = marker.getLngLat();
-        if (ml.on && mlInside(p.lng, p.lat) === false) {
-          hint('That point is outside the city outlines: the ML correction is offered inside cities only.', true);
-          marker.setLngLat(from);
-          drawCircle();
-          return;
-        }
-        setPoint(p.lng, p.lat);
+        $lat.value = p.lat.toFixed(4);
+        $lon.value = p.lng.toFixed(4);
+        form.dispatchEvent(new Event('change'));     // the ML picker follows the location
       });
     }
-    if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), ml.on ? 12 : 8) });
+    if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 8) });
   }
 
   function syncFromInputs(){
-    const p = point();
-    if (map && p) placeMarker(p.lon, p.lat, { fly: true });
-    drawCircle();
+    const lat = parseFloat($lat.value), lon = parseFloat($lon.value);
+    if (map && Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+      placeMarker(lon, lat, { fly: true });
+    }
   }
   $lat.addEventListener('change', syncFromInputs);
   $lon.addEventListener('change', syncFromInputs);
@@ -396,47 +476,23 @@ function initLocationMap(form){
                     'https://c.tile.openstreetmap.org/{z}/{x}/{y}.png'],
             attribution: '\u00a9 OpenStreetMap',
           },
-          'ml-areas': { type: 'geojson', data: EMPTY_FC },
-          'ml-circle': { type: 'geojson', data: EMPTY_FC },
         },
-        layers: [
-          { id: 'osm', type: 'raster', source: 'osm' },
-          { id: 'ml-areas-line', type: 'line', source: 'ml-areas', paint: { 'line-color': '#000000', 'line-width': 2 } },
-          { id: 'ml-circle-fill', type: 'fill', source: 'ml-circle',
-            paint: { 'fill-color': '#e97770', 'fill-opacity': 0.2 } },
-          { id: 'ml-circle-line', type: 'line', source: 'ml-circle',
-            paint: { 'line-color': '#b8483f', 'line-width': 2 } },
-        ],
+        layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
       },
       center: [10, 40], zoom: 1.4,
       attributionControl: { compact: true },
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
     map.on('click', e => {
-      if (ml.on && mlInside(e.lngLat.lng, e.lngLat.lat) === false) {
-        hint('That point is outside the city outlines: the ML correction is offered inside cities only.', true);
-        return;
-      }
-      setPoint(e.lngLat.lng, e.lngLat.lat);
+      $lat.value = e.lngLat.lat.toFixed(4);
+      $lon.value = e.lngLat.lng.toFixed(4);
+      placeMarker(e.lngLat.lng, e.lngLat.lat);
+      form.dispatchEvent(new Event('change'));
     });
-    map.on('moveend', () => { clearTimeout(timer); timer = setTimeout(loadAreas, 250); });
-    map.once('load', () => {
-      ready = true;
-      syncFromInputs();          // e.g. browser autofill
-      loadAreas();
-    });
+    if ($lat.value && $lon.value) map.once('load', syncFromInputs);   // e.g. browser autofill
   }
 
-  return {
-    ensure(){ if (!map) create(); else map.resize(); },
-    setMl(on, radius){
-      const changed = on !== ml.on;
-      ml = { on, radius: Number(radius) || 200 };
-      if (changed) loadAreas();
-      drawCircle();
-    },
-    mlInside(){ const p = point(); return p ? mlInside(p.lon, p.lat) : null; },
-  };
+  return { ensure(){ if (!map) create(); else map.resize(); } };
 }
 
 /* City picker for future files: the CMIP6 archive only exists for the GHSL
@@ -603,9 +659,21 @@ function initEpwRequestForm(form){
   const $uhiMethodField = form.querySelector('[data-uhi-method-field]');
   const $mlField = form.querySelector('[data-ml-field]');
   const $mlRadius = form.querySelector('#reqMlRadius');
+  const $mlMapWrap = form.querySelector('[data-ml-map-wrap]');
   // the ML correction runs on the office worker behind the intake service: cloud route only
   if (!EPW_USE_CLOUD) $uhiMethod.querySelector('option[value="ML"]').remove();
   const mlOn = () => $uhi.checked && $uhiMethod.value === 'ML';
+  // the weather-file location of step 2: the custom point, else the picked city
+  const stepLocation = () => {
+    if ($custom.checked) {
+      const lat = parseFloat($lat.value), lon = parseFloat($lon.value);
+      return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+        ? { lat, lon, cityId: null } : null;
+    }
+    const c = cityPicker.get();
+    return c ? { lat: c.lat, lon: c.lon, cityId: c.id } : null;
+  };
+  const mlPicker = initMlPicker(form, stepLocation);
   const $costNote = form.querySelector('[data-cost-note]');
   const $allCheckboxes = [...form.querySelectorAll('.svc-req-check input[type="checkbox"]')];
 
@@ -623,8 +691,6 @@ function initEpwRequestForm(form){
   function syncVisibility(){
     // A custom (map) location has no CMIP6 city behind it, so future files are
     // switched off and locked while it is on.
-    // The ML correction needs a point on the map, so it switches the custom location on.
-    if (mlOn()) $custom.checked = true;
     const customOn = $custom.checked;
     $futBoxes.forEach(b => { if (customOn) b.checked = false; b.disabled = customOn; });
     $futCol.classList.toggle('is-disabled', customOn);
@@ -639,14 +705,14 @@ function initEpwRequestForm(form){
     $uhiMethodField.hidden = !$uhi.checked;
     $lczField.hidden = !$uhi.checked || mlOn();
     $mlField.hidden = !mlOn();
-    $custom.disabled = mlOn();
+    $mlMapWrap.hidden = !mlOn();
     // A city is the default for everything. A custom location (map) is an opt-in
     // for historical files: future files only exist for the GHSL cities.
     $customWrap.hidden = false;
     $customPanel.hidden = !customOn;
     $cityField.hidden = customOn;
     if (customOn) locationMap.ensure();               // after un-hiding: a map needs a visible box
-    locationMap.setMl(mlOn(), $mlRadius.value);
+    mlPicker.update(mlOn());           // after un-hiding, for the same reason
     // :has() row-tint is CSS-native in current browsers; this class
     // toggle is the fallback for anything older so "checked" is never
     // silently invisible.
@@ -713,7 +779,7 @@ function initEpwRequestForm(form){
                 uhi: $uhi.checked, turnstileToken: turnstileToken() };
     if (sel.histSel.includes('AMY')) p.amyYear = $amyYear.value;
     if (sel.histSel.includes('TMY')) { p.tmyStart = $tmyStart.value; p.tmyEnd = $tmyEnd.value; }
-    if (mlOn()) { p.uhiMethod = 'ML'; p.mlRadius = $mlRadius.value; }
+    if (mlOn()) { p.uhiMethod = 'ML'; p.mlRadius = $mlRadius.value; Object.assign(p, mlPicker.get()); }
     else if ($uhi.checked) p.lcz = form.querySelector('#reqLcz').value;
     if (sel.futSel.length) {
       p.cityId = sel.city ? sel.city.id : null;
@@ -769,7 +835,8 @@ function initEpwRequestForm(form){
       }
     }
 
-    lines.push('', `UHI correction: ${mlOn() ? 'yes (ML-UrbanHeat, ' + $mlRadius.value + ' m around the point)'
+    const mp = mlOn() ? mlPicker.get() : {};
+    lines.push('', `UHI correction: ${mlOn() ? 'yes (ML-UrbanHeat, ' + $mlRadius.value + ' m around ' + mp.mlLat + ', ' + mp.mlLon + ')'
       : $uhi.checked ? 'yes (LCZ ' + form.querySelector('#reqLcz').value + ')' : 'no'}`);
     if (notes) lines.push('', `Notes: ${notes}`);
 
@@ -803,14 +870,14 @@ function initEpwRequestForm(form){
         form.querySelector('#reqLat').focus();
         return;
       }
-      if (mlOn() && locationMap.mlInside() === false) {
-        setStatus('error', 'The ML correction needs a point inside one of the black city outlines on the map.');
-        return;
-      }
     } else if (!city) {
       setStatus('error', 'Pick a city from the list' +
         ' (or tick "Use a custom location" for a map).');
       form.querySelector('#reqCity').focus();
+      return;
+    }
+    if (mlOn() && mlPicker.get().error) {
+      setStatus('error', mlPicker.get().error);
       return;
     }
     const years = [];
