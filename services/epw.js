@@ -283,7 +283,7 @@ function initMlPicker(form, getLocation){
   const $msg = form.querySelector('[data-ml-msg]');
   const $radius = form.querySelector('#reqMlRadius');
   if (!mapEl || typeof maplibregl === 'undefined' || !EPW_ML_AREAS_URL) {
-    return { update(){}, get: () => ({ error: 'The ML correction is not available on this page.' }) };
+    return { update(){}, get: () => ({ error: 'The urban heat correction is not available on this page.' }) };
   }
   let map = null, marker = null, ready = false;
   let on = false;
@@ -318,13 +318,13 @@ function initMlPicker(form, getLocation){
 
   function choose(lon, lat){
     if (outline && !inGeometry(lon, lat, outline.geometry)) {
-      say('That point is outside the black outline: choose a point in the city of your location.', true);
+      say('That point is outside the black outline: choose a site inside the city.', true);
       draw();                    // the marker goes back to the last valid point
       return;
     }
     point = { lat, lon };
-    say(`Point ${lat.toFixed(4)}, ${lon.toFixed(4)}: the correction averages over the ${radius()} m circle. ` +
-        'Click or drag to move it inside the black outline.');
+    say(`Your site: ${lat.toFixed(4)}, ${lon.toFixed(4)}, with a ${radius()} m circle around it. ` +
+        'Click or drag to move it anywhere inside the black outline of the city.');
     draw();
   }
 
@@ -347,8 +347,8 @@ function initMlPicker(form, getLocation){
                || feats.find(f => inGeometry(loc.lon, loc.lat, f.geometry)) || null;
         if (!outline) {
           state = 'outside';
-          say('Your location is not in a city (an urban centre plus 1 km), so the ML correction cannot be used here. ' +
-              'Choose the UWG correction or a location in a city.', true);
+          say('This location is not in a city, so the urban heat correction is not available here. ' +
+              'Untick it, or choose a location in a city.', true);
         } else {
           state = 'ok';
           choose(point.lon, point.lat);
@@ -422,8 +422,8 @@ function initMlPicker(form, getLocation){
     get(){
       if (!getLocation()) return { error: 'Choose the location in step 2 first.' };
       if (state === 'loading') return { error: 'Wait for the city outline to load, then send again.' };
-      if (state === 'outside') return { error: 'Your location is not in a city: the ML correction cannot be used there; choose UWG.' };
-      if (!point) return { error: 'Pick the point for the ML correction on the map in step 4.' };
+      if (state === 'outside') return { error: 'This location is not in a city: untick the urban heat correction, or choose a location in a city.' };
+      if (!point) return { error: 'Pick your site on the map in step 4.' };
       return { mlLat: point.lat.toFixed(4), mlLon: point.lon.toFixed(4) };
     },
   };
@@ -531,7 +531,7 @@ function initCityPicker(form){
     if (!shown.length) {
       const li = document.createElement('li');
       li.className = 'is-empty';
-      li.textContent = cities ? 'No matching city in the GHSL list' : 'Loading city list…';
+      li.textContent = cities ? 'No matching city in the list' : 'Loading city list…';
       $list.appendChild(li);
     }
     shown.forEach((c, i) => {
@@ -566,7 +566,7 @@ function initCityPicker(form){
     selected = c;
     $input.value = label(c);
     $picked.hidden = false;
-    $picked.textContent = `GHSL urban centre ${c.id} · ${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}`;
+    $picked.textContent = `${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}`;
     close();
     form.dispatchEvent(new Event('change'));
   }
@@ -660,8 +660,9 @@ function initEpwRequestForm(form){
   const $mlField = form.querySelector('[data-ml-field]');
   const $mlRadius = form.querySelector('#reqMlRadius');
   const $mlMapWrap = form.querySelector('[data-ml-map-wrap]');
-  // the ML correction runs on the office worker behind the intake service: cloud route only
-  if (!EPW_USE_CLOUD) $uhiMethod.querySelector('option[value="ML"]').remove();
+  // The cloud route always uses the ML correction (UWG is not offered for now). It runs on the office worker
+  // behind the intake service, so the form-mail fallback keeps the LCZ choice.
+  if (!EPW_USE_CLOUD) $uhiMethod.value = 'UWG';
   const mlOn = () => $uhi.checked && $uhiMethod.value === 'ML';
   // the weather-file location of step 2: the custom point, else the picked city
   const stepLocation = () => {
@@ -817,7 +818,7 @@ function initEpwRequestForm(form){
       `Project / client: ${name || '/'}`,
       `Email: ${email || '/'}`,
       `Location: ${lat || '?'}, ${lon || '?'}`,
-      ...(!customOn && city ? [`City: ${city.name}, ${city.country} (GHSL ID ${city.id})`] : []),
+      ...(!customOn && city ? [`City: ${city.name}, ${city.country}`] : []),
       '',
       `Historical EPW (FREE): ${histSel.length ? histSel.join(', ') : 'none'}`,
     ];
@@ -836,7 +837,7 @@ function initEpwRequestForm(form){
     }
 
     const mp = mlOn() ? mlPicker.get() : {};
-    lines.push('', `UHI correction: ${mlOn() ? 'yes (ML-UrbanHeat, ' + $mlRadius.value + ' m around ' + mp.mlLat + ', ' + mp.mlLon + ')'
+    lines.push('', `Urban heat correction: ${mlOn() ? 'yes (' + $mlRadius.value + ' m around ' + mp.mlLat + ', ' + mp.mlLon + ')'
       : $uhi.checked ? 'yes (LCZ ' + form.querySelector('#reqLcz').value + ')' : 'no'}`);
     if (notes) lines.push('', `Notes: ${notes}`);
 
@@ -941,8 +942,8 @@ function initEpwRequestForm(form){
       $thanks.setAttribute('data-form-thanks', '');
       $thanks.append(EPW_USE_CLOUD
         ? (mlOn()
-          ? `Thanks${name ? ', ' + name : ''} — your request is queued. The ML urban correction runs on our own servers `
-            + `and takes longer than the other files; the weather files will be sent to ${email}. `
+          ? `Thanks${name ? ', ' + name : ''} — your request is queued. Files with the urban heat correction take `
+            + `longer to make; the weather files will be sent to ${email}. `
             + `Please also check your spam folder. `
           : `Thanks${name ? ', ' + name : ''} — your request is being processed. The weather files will be sent to ${email}, `
             + `usually within ${futSel.length ? 'an hour' : '15 minutes'}. Please also check your spam folder. `)
