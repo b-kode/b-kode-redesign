@@ -190,7 +190,7 @@ async function initEpwDemo(el){
         color: '#e97770', values: f.med, area: { lo: f.lo, hi: f.hi },
       });
       const dP99 = fut.stats[vn].p99 - yt.historical.stats[vn].p99;
-      capExtra = ` &nbsp;·&nbsp; P99 shifts <strong>${fmt1(dP99)} ${unit}</strong> ` +
+      capExtra = ` &nbsp;·&nbsp; the highest values (top 1 %) shift by <strong>${fmt1(dP99)} ${unit}</strong> ` +
                  `(${yt.historical.stats[vn].p99.toFixed(1)} → ${fut.stats[vn].p99.toFixed(1)} ${unit}).`;
     }
     $fig.innerHTML = lineChart(series, {
@@ -198,7 +198,7 @@ async function initEpwDemo(el){
       aria: data.vars[vn].label + ' by month for ' + city.label,
     });
     $cap.innerHTML = `<strong>${city.label}</strong> — ${data.vars[vn].label}, ` +
-      `${$type.value} file, monthly P10–P90 band.` + capExtra;
+      `${$type.value} file; the band shows where most values of each month fall.` + capExtra;
   }
   [$city, $type].forEach(s => s.addEventListener('change', () => { refreshFutures(); render(); }));
   [$var, $fut].forEach(s => s.addEventListener('change', render));
