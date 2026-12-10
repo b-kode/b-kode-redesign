@@ -190,7 +190,7 @@ async function initEpwDemo(el){
         color: '#e97770', values: f.med, area: { lo: f.lo, hi: f.hi },
       });
       const dP99 = fut.stats[vn].p99 - yt.historical.stats[vn].p99;
-      capExtra = ` &nbsp;·&nbsp; P99 shifts <strong>${fmt1(dP99)} ${unit}</strong> ` +
+      capExtra = ` &nbsp;·&nbsp; the highest values (top 1 %) shift by <strong>${fmt1(dP99)} ${unit}</strong> ` +
                  `(${yt.historical.stats[vn].p99.toFixed(1)} → ${fut.stats[vn].p99.toFixed(1)} ${unit}).`;
     }
     $fig.innerHTML = lineChart(series, {
@@ -198,7 +198,7 @@ async function initEpwDemo(el){
       aria: data.vars[vn].label + ' by month for ' + city.label,
     });
     $cap.innerHTML = `<strong>${city.label}</strong> — ${data.vars[vn].label}, ` +
-      `${$type.value} file, monthly P10–P90 band.` + capExtra;
+      `${$type.value} file; the band shows where most values of each month fall.` + capExtra;
   }
   [$city, $type].forEach(s => s.addEventListener('change', () => { refreshFutures(); render(); }));
   [$var, $fut].forEach(s => s.addEventListener('change', render));
@@ -213,7 +213,8 @@ async function initEpwDemo(el){
    (AMY = one specific year, TMY = a reference period) for any
    coordinate; future TMY/DSY/XTMY/XDSY from CMIP6 for a GHSL city only
    (a global warming level, default 3 °C, or SSP2-4.5 / SSP5-8.5);
-   UHI correction needs an LCZ. Submits to the B-Kode intake service
+   UHI correction needs an LCZ (UWG) or a point picked on its own map in
+   the location's city (ML-UrbanHeat, initMlPicker). Submits to the B-Kode intake service
    (cloud route, default) when EPW_INTAKE_URL and EPW_TURNSTILE_SITEKEY
    are set; otherwise to Formspree (see EPW_FORMSPREE_ENDPOINT below),
    and to a pre-filled mailto if that isn't configured either.
@@ -229,6 +230,204 @@ const EPW_FORMSPREE_ENDPOINT = 'https://formspree.io/f/myknozkr';
 const EPW_INTAKE_URL = 'https://epw-intake-531138150116.europe-west4.run.app/request';
 const EPW_TURNSTILE_SITEKEY = '0x4AAAAAAGV4JQpM8fwNUxqf';   // Cloudflare Turnstile site key (bot check)
 const EPW_USE_CLOUD = Boolean(EPW_INTAKE_URL && EPW_TURNSTILE_SITEKEY);
+
+/* ML urban correction: the point it averages around is chosen on its own map
+   in step 4, separate from the weather-file location of step 2. The intake
+   service answers GET /ml-areas?bbox=w,s,e,n with the GHS urban centres
+   (R2024A) grown by 1 km in that box, the same area its own check accepts.
+   The map opens on the chosen location and shows only the outline of the urban
+   centre that location lies in; the point (default: the location itself) can
+   be moved inside that outline. The server checks the point again. */
+const EPW_ML_AREAS_URL = EPW_INTAKE_URL ? EPW_INTAKE_URL.replace(/\/request$/, '/ml-areas') : '';
+const ML_VIEW_HALF_DEG = 0.4;          // box fetched around the location: the outline of a large city fits in it
+
+// ray casting on one ring of [lon, lat] pairs
+function inRing(x, y, ring){
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+// point in a GeoJSON Polygon / MultiPolygon (holes excluded)
+function inGeometry(lon, lat, g){
+  const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+  return polys.some(rings => inRing(lon, lat, rings[0]) && !rings.slice(1).some(h => inRing(lon, lat, h)));
+}
+// bounding box [[w, s], [e, n]] of a GeoJSON Polygon / MultiPolygon
+function geometryBounds(g){
+  const polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  let w = 180, s = 90, e = -180, n = -90;
+  polys.forEach(rings => rings[0].forEach(([x, y]) => {
+    w = Math.min(w, x); e = Math.max(e, x); s = Math.min(s, y); n = Math.max(n, y);
+  }));
+  return [[w, s], [e, n]];
+}
+// circle of radius_m around the point as a 64-vertex polygon (local equirectangular; < 0.1 % off at 1 km)
+function circlePolygon(lon, lat, radius_m){
+  const m = 111320, ring = [];
+  for (let i = 0; i <= 64; i++) {
+    const a = 2 * Math.PI * i / 64;
+    ring.push([lon + radius_m * Math.cos(a) / (m * Math.cos(lat * Math.PI / 180)), lat + radius_m * Math.sin(a) / m]);
+  }
+  return { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } };
+}
+const EMPTY_FC = { type: 'FeatureCollection', features: [] };
+
+/* getLocation() -> { lat, lon, cityId } of step 2, or null. update() after the
+   location, the method or the radius changed. get() -> the request fields
+   ({ mlLat, mlLon }) or an { error } to show. */
+function initMlPicker(form, getLocation){
+  const mapEl = form.querySelector('#reqMlMap');
+  const $msg = form.querySelector('[data-ml-msg]');
+  const $radius = form.querySelector('#reqMlRadius');
+  if (!mapEl || typeof maplibregl === 'undefined' || !EPW_ML_AREAS_URL) {
+    return { update(){}, get: () => ({ error: 'The urban heat correction is not available on this page.' }) };
+  }
+  let map = null, marker = null, ready = false;
+  let on = false;
+  let locKey = '';            // the location the outline was loaded for
+  let outline = null;         // GeoJSON feature of the location's urban centre; null = not (yet) known
+  let state = 'idle';         // idle | loading | ok | outside | failed
+  let point = null;           // { lat, lon }
+  let pending = null;
+
+  const say = (text, warn) => {
+    $msg.textContent = text;
+    $msg.classList.toggle('is-warn', Boolean(warn));
+  };
+  const radius = () => Number($radius.value) || 200;
+
+  function draw(){
+    if (!ready) return;
+    map.getSource('ml-area').setData(outline ? { type: 'FeatureCollection', features: [outline] } : EMPTY_FC);
+    map.getSource('ml-circle').setData(point && state !== 'outside' ? circlePolygon(point.lon, point.lat, radius()) : EMPTY_FC);
+    if (point && state !== 'outside') {
+      if (marker) marker.setLngLat([point.lon, point.lat]);
+      else {
+        marker = new maplibregl.Marker({ draggable: true, color: '#e97770' }).setLngLat([point.lon, point.lat]).addTo(map);
+        marker.on('drag', () => {
+          const p = marker.getLngLat();
+          map.getSource('ml-circle').setData(circlePolygon(p.lng, p.lat, radius()));
+        });
+        marker.on('dragend', () => { const p = marker.getLngLat(); choose(p.lng, p.lat); });
+      }
+    } else if (marker) { marker.remove(); marker = null; }
+  }
+
+  function choose(lon, lat){
+    if (outline && !inGeometry(lon, lat, outline.geometry)) {
+      say('That point is outside the black outline: choose a site inside the city.', true);
+      draw();                    // the marker goes back to the last valid point
+      return;
+    }
+    point = { lat, lon };
+    say(`Your site: ${lat.toFixed(4)}, ${lon.toFixed(4)}, with a ${radius()} m circle around it. ` +
+        'Click or drag to move it anywhere inside the black outline of the city.');
+    draw();
+  }
+
+  function load(loc){
+    if (pending) pending.abort();
+    state = 'loading'; outline = null; point = { lat: loc.lat, lon: loc.lon };
+    say('Loading the city outline…');
+    draw();
+    const bbox = [loc.lon - ML_VIEW_HALF_DEG, loc.lat - ML_VIEW_HALF_DEG / 2,
+                  loc.lon + ML_VIEW_HALF_DEG, loc.lat + ML_VIEW_HALF_DEG / 2]
+      .map((v, i) => Math.max(Math.min(v, i % 2 ? 90 : 180), i % 2 ? -90 : -180).toFixed(4)).join(',');
+    pending = new AbortController();
+    fetch(`${EPW_ML_AREAS_URL}?bbox=${bbox}`, { signal: pending.signal })
+      .then(r => r.ok ? r.json() : Promise.reject(new Error(r.status)))
+      .then(fc => {
+        const feats = fc.features || [];
+        // the centre that holds the location; a picked city's own id first (its point may sit in two outlines)
+        outline = feats.find(f => loc.cityId != null && f.properties.city_id === loc.cityId
+                               && inGeometry(loc.lon, loc.lat, f.geometry))
+               || feats.find(f => inGeometry(loc.lon, loc.lat, f.geometry)) || null;
+        if (!outline) {
+          state = 'outside';
+          say('This location is not in a city, so the urban heat correction is not available here. ' +
+              'Untick it, or choose a location in a city.', true);
+        } else {
+          state = 'ok';
+          choose(point.lon, point.lat);
+          if (ready) map.fitBounds(geometryBounds(outline.geometry), { padding: 20, duration: 0 });
+        }
+        draw();
+      })
+      .catch(err => {
+        if (err.name === 'AbortError') return;
+        state = 'failed'; outline = null;
+        say('The city outline could not be loaded; the point is checked when you send the request.', true);
+        draw();
+      });
+  }
+
+  function create(loc){
+    map = new maplibregl.Map({
+      container: mapEl,
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: 'raster', tileSize: 256,
+            tiles: ['https://a.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    'https://b.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    'https://c.tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            attribution: '\u00a9 OpenStreetMap',
+          },
+          'ml-area': { type: 'geojson', data: EMPTY_FC },
+          'ml-circle': { type: 'geojson', data: EMPTY_FC },
+        },
+        layers: [
+          { id: 'osm', type: 'raster', source: 'osm' },
+          { id: 'ml-area-line', type: 'line', source: 'ml-area', paint: { 'line-color': '#000000', 'line-width': 2 } },
+          { id: 'ml-circle-fill', type: 'fill', source: 'ml-circle', paint: { 'fill-color': '#e97770', 'fill-opacity': 0.2 } },
+          { id: 'ml-circle-line', type: 'line', source: 'ml-circle', paint: { 'line-color': '#b8483f', 'line-width': 2 } },
+        ],
+      },
+      center: [loc.lon, loc.lat], zoom: 12,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+    map.on('click', e => { if (state === 'ok' || state === 'failed') choose(e.lngLat.lng, e.lngLat.lat); });
+    map.once('load', () => {
+      ready = true;
+      if (outline) map.fitBounds(geometryBounds(outline.geometry), { padding: 20, duration: 0 });
+      draw();
+    });
+  }
+
+  return {
+    update(isOn){
+      on = isOn;
+      if (!on) return;
+      const loc = getLocation();
+      if (!loc) {
+        locKey = ''; state = 'idle'; outline = null; point = null;
+        say('Choose the location in step 2 first: this map then opens on it.', true);
+        if (ready) draw();
+        return;
+      }
+      if (!map) create(loc); else map.resize();
+      const key = `${loc.lat.toFixed(4)},${loc.lon.toFixed(4)},${loc.cityId}`;
+      if (key !== locKey) {          // a new location: start again from it
+        locKey = key;
+        map.jumpTo({ center: [loc.lon, loc.lat], zoom: 12 });
+        load(loc);
+      } else if (point && state === 'ok') choose(point.lon, point.lat);   // radius changed
+      else draw();
+    },
+    get(){
+      if (!getLocation()) return { error: 'Choose the location in step 2 first.' };
+      if (state === 'loading') return { error: 'Wait for the city outline to load, then send again.' };
+      if (state === 'outside') return { error: 'This location is not in a city: untick the urban heat correction, or choose a location in a city.' };
+      if (!point) return { error: 'Pick your site on the map in step 4.' };
+      return { mlLat: point.lat.toFixed(4), mlLon: point.lon.toFixed(4) };
+    },
+  };
+}
 
 /* Pick-a-point map for the optional "custom location" (historical files
    only). It is created the first time the panel is shown (a map inside a
@@ -249,6 +448,7 @@ function initLocationMap(form){
         const p = marker.getLngLat();
         $lat.value = p.lat.toFixed(4);
         $lon.value = p.lng.toFixed(4);
+        form.dispatchEvent(new Event('change'));     // the ML picker follows the location
       });
     }
     if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 8) });
@@ -287,6 +487,7 @@ function initLocationMap(form){
       $lat.value = e.lngLat.lat.toFixed(4);
       $lon.value = e.lngLat.lng.toFixed(4);
       placeMarker(e.lngLat.lng, e.lngLat.lat);
+      form.dispatchEvent(new Event('change'));
     });
     if ($lat.value && $lon.value) map.once('load', syncFromInputs);   // e.g. browser autofill
   }
@@ -330,7 +531,7 @@ function initCityPicker(form){
     if (!shown.length) {
       const li = document.createElement('li');
       li.className = 'is-empty';
-      li.textContent = cities ? 'No matching city in the GHSL list' : 'Loading city list…';
+      li.textContent = cities ? 'No matching city in the list' : 'Loading city list…';
       $list.appendChild(li);
     }
     shown.forEach((c, i) => {
@@ -365,7 +566,7 @@ function initCityPicker(form){
     selected = c;
     $input.value = label(c);
     $picked.hidden = false;
-    $picked.textContent = `GHSL urban centre ${c.id} · ${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}`;
+    $picked.textContent = `${c.lat.toFixed(2)}, ${c.lon.toFixed(2)}`;
     close();
     form.dispatchEvent(new Event('change'));
   }
@@ -454,6 +655,26 @@ function initEpwRequestForm(form){
   const $xmySub = form.querySelector('[data-xmy-sub]');
   const $uhi = form.querySelector('#reqUhi');
   const $lczField = form.querySelector('[data-lcz-field]');
+  const $uhiMethod = form.querySelector('#reqUhiMethod');
+  const $uhiMethodField = form.querySelector('[data-uhi-method-field]');
+  const $mlField = form.querySelector('[data-ml-field]');
+  const $mlRadius = form.querySelector('#reqMlRadius');
+  const $mlMapWrap = form.querySelector('[data-ml-map-wrap]');
+  // The cloud route always uses the ML correction (UWG is not offered for now). It runs on the office worker
+  // behind the intake service, so the form-mail fallback keeps the LCZ choice.
+  if (!EPW_USE_CLOUD) $uhiMethod.value = 'UWG';
+  const mlOn = () => $uhi.checked && $uhiMethod.value === 'ML';
+  // the weather-file location of step 2: the custom point, else the picked city
+  const stepLocation = () => {
+    if ($custom.checked) {
+      const lat = parseFloat($lat.value), lon = parseFloat($lon.value);
+      return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180
+        ? { lat, lon, cityId: null } : null;
+    }
+    const c = cityPicker.get();
+    return c ? { lat: c.lat, lon: c.lon, cityId: c.id } : null;
+  };
+  const mlPicker = initMlPicker(form, stepLocation);
   const $costNote = form.querySelector('[data-cost-note]');
   const $allCheckboxes = [...form.querySelectorAll('.svc-req-check input[type="checkbox"]')];
 
@@ -482,13 +703,17 @@ function initEpwRequestForm(form){
     $amySub.hidden = !form.querySelector('input[value="AMY"]').checked;
     $tmySub.hidden = !form.querySelector('input[value="TMY"][data-hist]').checked;
     $xmySub.hidden = !$xmyBoxes.some(b => b.checked);
-    $lczField.hidden = !$uhi.checked;
+    $uhiMethodField.hidden = !$uhi.checked;
+    $lczField.hidden = !$uhi.checked || mlOn();
+    $mlField.hidden = !mlOn();
+    $mlMapWrap.hidden = !mlOn();
     // A city is the default for everything. A custom location (map) is an opt-in
     // for historical files: future files only exist for the GHSL cities.
     $customWrap.hidden = false;
     $customPanel.hidden = !customOn;
     $cityField.hidden = customOn;
     if (customOn) locationMap.ensure();               // after un-hiding: a map needs a visible box
+    mlPicker.update(mlOn());           // after un-hiding, for the same reason
     // :has() row-tint is CSS-native in current browsers; this class
     // toggle is the fallback for anything older so "checked" is never
     // silently invisible.
@@ -555,7 +780,8 @@ function initEpwRequestForm(form){
                 uhi: $uhi.checked, turnstileToken: turnstileToken() };
     if (sel.histSel.includes('AMY')) p.amyYear = $amyYear.value;
     if (sel.histSel.includes('TMY')) { p.tmyStart = $tmyStart.value; p.tmyEnd = $tmyEnd.value; }
-    if ($uhi.checked) p.lcz = form.querySelector('#reqLcz').value;
+    if (mlOn()) { p.uhiMethod = 'ML'; p.mlRadius = $mlRadius.value; Object.assign(p, mlPicker.get()); }
+    else if ($uhi.checked) p.lcz = form.querySelector('#reqLcz').value;
     if (sel.futSel.length) {
       p.cityId = sel.city ? sel.city.id : null;
       if ($futMode.value === 'gwl') p.gwl = form.querySelector('#reqGwl').value;
@@ -592,7 +818,7 @@ function initEpwRequestForm(form){
       `Project / client: ${name || '/'}`,
       `Email: ${email || '/'}`,
       `Location: ${lat || '?'}, ${lon || '?'}`,
-      ...(!customOn && city ? [`City: ${city.name}, ${city.country} (GHSL ID ${city.id})`] : []),
+      ...(!customOn && city ? [`City: ${city.name}, ${city.country}`] : []),
       '',
       `Historical EPW (FREE): ${histSel.length ? histSel.join(', ') : 'none'}`,
     ];
@@ -610,7 +836,9 @@ function initEpwRequestForm(form){
       }
     }
 
-    lines.push('', `UHI correction: ${$uhi.checked ? 'yes (LCZ ' + form.querySelector('#reqLcz').value + ')' : 'no'}`);
+    const mp = mlOn() ? mlPicker.get() : {};
+    lines.push('', `Urban heat correction: ${mlOn() ? 'yes (' + $mlRadius.value + ' m around ' + mp.mlLat + ', ' + mp.mlLon + ')'
+      : $uhi.checked ? 'yes (LCZ ' + form.querySelector('#reqLcz').value + ')' : 'no'}`);
     if (notes) lines.push('', `Notes: ${notes}`);
 
     return { name, email, lat, lon, notes, histSel, futSel, city, customOn, lines };
@@ -647,6 +875,10 @@ function initEpwRequestForm(form){
       setStatus('error', 'Pick a city from the list' +
         ' (or tick "Use a custom location" for a map).');
       form.querySelector('#reqCity').focus();
+      return;
+    }
+    if (mlOn() && mlPicker.get().error) {
+      setStatus('error', mlPicker.get().error);
       return;
     }
     const years = [];
@@ -709,8 +941,12 @@ function initEpwRequestForm(form){
       $thanks.className = 'svc-req-status svc-req-status--ok';
       $thanks.setAttribute('data-form-thanks', '');
       $thanks.append(EPW_USE_CLOUD
-        ? `Thanks${name ? ', ' + name : ''} — your request is being processed. The weather files will be sent to ${email}, `
-          + `usually within ${futSel.length ? 'an hour' : '15 minutes'}. Please also check your spam folder. `
+        ? (mlOn()
+          ? `Thanks${name ? ', ' + name : ''} — your request is queued. Files with the urban heat correction take `
+            + `longer to make; the weather files will be sent to ${email}. `
+            + `Please also check your spam folder. `
+          : `Thanks${name ? ', ' + name : ''} — your request is being processed. The weather files will be sent to ${email}, `
+            + `usually within ${futSel.length ? 'an hour' : '15 minutes'}. Please also check your spam folder. `)
         : `Thanks${name ? ', ' + name : ''} — your EPW request has been sent. We'll follow up at ${email || 'the email you provided'} shortly. `);
       const again = document.createElement('button');
       again.type = 'button';

@@ -547,6 +547,7 @@
   font-size: 0.8em;
   color: var(--text);
 }
+.svc-req-map-hint.is-warn{ color: var(--accent-ink, #b8483f); font-weight: 700; }
 .svc-req-label-note{
   font-weight: 400;
   text-transform: none;
@@ -687,3 +688,4 @@
 .svc-study-cta{ display: inline-block; text-decoration: none; }
 .svc-study-cta:hover{ color: #fff; text-decoration: none; }
 @media (max-width: 700px){ .svc-study-steps{ grid-template-columns: 1fr; } }
+.svc-req-step [data-ml-map-wrap]{ margin: 0.9em 0 1em; }

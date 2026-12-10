@@ -106,11 +106,11 @@
 									</li>
 									<li>
 										<span class="pico"><i class="fas fa-layer-group"></i></span>
-										<span><strong>Best data available</strong>Combines historical reanalysis grid data (ERA5-Land) with local WMO weather stations and future CMIP6 projections.</span>
+										<span><strong>Best data available</strong>Combines historical climate data with local weather station records and the latest climate projections.</span>
 									</li>
 									<li>
 										<span class="pico"><i class="fas fa-city"></i></span>
-										<span><strong>Urban Heat Island effect</strong>Uses Local Climate Zones combined with the Urban Weather Generator to generate site-specific urban weather files.</span>
+										<span><strong>Urban Heat Island effect</strong>Pick your site in the city on a map: the weather file then includes the extra urban heat around it.</span>
 									</li>
 								</ul>
 							</div>
@@ -125,9 +125,9 @@
 
 							<div class="svc-block">
 								<h2>Demo</h2>
-								<p>Real monthly climate profile for each demo city — the shaded band is the
-								   P10–P90 spread, the line the median. Historical (1991–2020) vs a future
-								   CMIP6 file for the same coordinate.</p>
+								<p>Real monthly climate profile for each demo city — the shaded band shows where
+								   most values of each month fall, the line the middle value. Historical (1991–2020) vs a future
+								   file for the same location.</p>
 								<div id="epwDemo">
 									<p class="svc-demo-loading">Loading demo data…</p>
 								</div>
@@ -136,7 +136,7 @@
 							<div class="svc-block">
 								<h2>Request an EPW file</h2>
 								<p class="svc-req-intro">
-									Pick a <strong>city</strong> from the GHSL list for historical and future (CMIP6) files.
+									Pick a <strong>city</strong> from the list for historical and future files.
 									For historical files only, you can also choose a custom location on a map.
 								</p>
 
@@ -160,7 +160,7 @@
 										<div class="svc-req-step-head"><span class="svc-req-step-no">2</span><h3>Location</h3></div>
 
 										<div class="svc-field svc-city-field" data-city-field>
-											<label for="reqCity">City (GHSL urban centre)</label>
+											<label for="reqCity">City</label>
 											<input type="text" id="reqCity" placeholder="Start typing, e.g. Ghent" autocomplete="off"
 												role="combobox" aria-expanded="false" aria-controls="reqCityList" aria-autocomplete="list">
 											<ul class="svc-city-list" id="reqCityList" role="listbox" hidden></ul>
@@ -198,7 +198,7 @@
 												<div class="svc-req-col-head">
 													<h3>Historical EPW</h3>
 												</div>
-												<p class="svc-req-col-sub">Derived from ERA5-Land reanalysis and local WMO stations (up to 2024).</p>
+												<p class="svc-req-col-sub">Based on historical climate data and local weather stations (up to 2024).</p>
 
 												<div class="svc-req-check-list">
 													<label class="svc-req-check"><input type="checkbox" name="hist" value="AMY" data-hist><span class="svc-req-check-box"></span> AMY &mdash; Actual Meteorological Year</label>
@@ -224,7 +224,7 @@
 												<div class="svc-req-col-head">
 													<h3>Future EPW</h3>
 												</div>
-												<p class="svc-req-col-sub">CMIP6 projections for the chosen city, by global warming level or emissions scenario.</p>
+												<p class="svc-req-col-sub">Climate projections for the chosen city, by global warming level or emissions scenario.</p>
 
 												<div class="svc-req-check-list">
 													<label class="svc-req-check"><input type="checkbox" name="fut" value="TMY" data-fut><span class="svc-req-check-box"></span> TMY &mdash; Typical Meteorological Year</label>
@@ -295,8 +295,26 @@
 										<div class="svc-req-row">
 											<label class="svc-req-check svc-req-uhi">
 												<input type="checkbox" id="reqUhi" checked><span class="svc-req-check-box"></span>
-												Apply Urban Heat Island correction (Local Climate Zone &times; UWG)
+												Apply Urban Heat Island correction
 											</label>
+										</div>
+										<div data-uhi-method-field hidden><input type="hidden" id="reqUhiMethod" value="ML"></div>
+										<div class="svc-req-row" data-ml-field hidden>
+											<div class="svc-field">
+												<label for="reqMlRadius">Area around your site</label>
+												<select id="reqMlRadius">
+													<option value="50">50 m</option>
+													<option value="100">100 m</option>
+													<option value="200" selected>200 m</option>
+													<option value="300">300 m</option>
+													<option value="500">500 m</option>
+												</select>
+												<p class="svc-req-hint">The weather file reflects the average urban heat within this circle.</p>
+											</div>
+										</div>
+										<div class="svc-req-map-wrap" data-ml-map-wrap>
+											<div class="svc-req-map" id="reqMlMap"></div>
+											<p class="svc-req-map-hint" data-ml-msg>Choose the location in step 2 first: this map then opens on it.</p>
 										</div>
 										<div class="svc-req-row" data-lcz-field>
 											<div class="svc-field">
